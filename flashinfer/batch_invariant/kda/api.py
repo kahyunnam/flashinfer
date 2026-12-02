@@ -48,7 +48,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from ..support import check_device, unsupported
-from .pool import ExactPool, get_pool
+from .pool import ExactPool, get_pool, slot_stride
 from .spec import (
     CHUNK,
     CLASS,
@@ -141,12 +141,31 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
             f"a state of shape {tuple(pool.shape)}",
             f"[slots, {HV}, {HEAD_DIM}, {HEAD_DIM}]",
         )
-    if not pool.is_contiguous():
-        raise unsupported(CLASS, "a non-contiguous state pool", "a contiguous pool")
+    dense = HV * HEAD_DIM * HEAD_DIM
+    if not pool[0].is_contiguous() or (
+        pool.shape[0] > 1 and (pool.stride(0) < dense or pool.stride(0) % 4)
+    ):
+        raise unsupported(
+            CLASS,
+            "a state pool whose slots are not dense or not 16-byte aligned",
+            "dense [HV, 128, 128] slots at a stride of at least the slot size and a multiple of 16 bytes",
+        )
     if pool.device != device:
         raise unsupported(
             CLASS, "a state on another device than the inputs", "one device"
         )
+
+
+def _overlaps_pool(pool: torch.Tensor, lo: int, nbytes: int) -> bool:
+    """Whether the bytes ``[lo, lo + nbytes)`` touch a slot of the pool (the room between spaced slots is not its)."""
+    base, step = pool.data_ptr(), slot_stride(pool) * 4
+    dense, S = math.prod(pool.shape[1:]) * 4, int(pool.shape[0])
+    if lo + nbytes <= base or lo >= base + (S - 1) * step + dense:
+        return False
+    i = max(0, (lo - base) // step)
+    return lo < base + i * step + dense or (
+        i + 1 < S and lo + nbytes > base + (i + 1) * step
+    )
 
 
 def _slot_ids(
@@ -559,8 +578,7 @@ def recurrent_kda_batch_invariant(
     slot_ids = _slot_ids(ssm_state_indices, N, dev, int(initial_state.shape[0]))
     if output is not None:
         _check_output(output, v)
-        lo, hi = output.data_ptr(), initial_state.data_ptr()
-        if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
+        if _overlaps_pool(initial_state, output.data_ptr(), output.numel() * 2):
             raise unsupported(
                 CLASS,
                 "an output that shares memory with the state pool",
@@ -730,7 +748,9 @@ def _append(
 
     spans([(offs[i], head) for i, (head, _, _) in enumerate(splits)])
     whole = [i for i, (_, w, _) in enumerate(splits) if w]
-    if whole and all(head == 0 and tail == 0 for head, _, tail in splits):
+    # the prefill kernel takes a dense pool; spaced slots go through the gathered states below
+    dense = pool.is_contiguous()
+    if dense and whole and all(head == 0 and tail == 0 for head, _, tail in splits):
         # whole chunks from boundaries only: the caller's rows and the pool's slots as they are
         rows, _ = _pinned(
             packed,
@@ -743,7 +763,7 @@ def _append(
             indices=slot_ids,
         )
         ep.begin(pool, slot_ids)
-    elif whole and _gathers_tokens(splits, int(pool.shape[1])):
+    elif dense and whole and _gathers_tokens(splits, int(pool.shape[1])):
         # the whole chunks gathered into one packed input, run on the pool's slots in place
         pieces = [
             (offs[i] + splits[i][0], offs[i] + splits[i][0] + splits[i][1])

@@ -1254,3 +1254,221 @@ def test_multi_token_step_staged_on_per_segment_states():
 
 if __name__ == "__main__" and "--digest" in sys.argv:
     print(json.dumps(_digest_cases(), sort_keys=True))
+
+
+CANARY = 7.25
+
+
+def spaced_pool(dense, pad=12, lead=16):
+    """``dense``'s slots ``pad`` fp32 values apart inside a larger buffer of canaries: the view, the buffer and the
+    mask of the values that belong to no slot."""
+    S, slot = dense.shape[0], dense[0].numel()
+    stride = slot + pad
+    buf = torch.full(
+        (lead + S * stride + lead,), CANARY, dtype=torch.float32, device=dense.device
+    )
+    view = buf.as_strided(dense.shape, (stride, D * D, D, 1), lead)
+    view.copy_(dense)
+    free = torch.ones(buf.shape, dtype=torch.bool, device=dense.device)
+    for i in range(S):
+        free[lead + i * stride : lead + i * stride + slot] = False
+    return view, buf, free
+
+
+@needs_device
+@pytest.mark.parametrize("h", [12, 96])
+def test_pool_with_spaced_slots_equals_the_dense_pool(h):
+    """A pool whose slots are dense but lie at a padded stride (a serving engine's paged cache): prefill, decode,
+    multi-token steps and the reset give the dense pool's rows and states, and nothing between the slots is written."""
+    from flashinfer.batch_invariant.kda.api import (
+        recurrent_kda_batch_invariant_extend,
+        recurrent_kda_batch_invariant_reset,
+    )
+
+    p = params(h)
+    n0 = [70, 33, 5, 16]
+    slots = [3, 0, 4, 1]
+    seqs = [make_seq(200, h, SEED + 700 + i, GATES["steep"]) for i in range(len(n0))]
+    refs = [one_shot(s, p)[0] for s in seqs]
+    dense = new_pool(seqs, slots)
+    view, buf, free = spaced_pool(dense)
+    assert not view.is_contiguous() and view.data_ptr() % 16 == 0
+    ids = torch.tensor(slots, dtype=torch.int32, device="cuda")
+
+    def both(fn):
+        a, b = fn(dense), fn(view)
+        assert same_bits(a, b)
+        assert same_bits(view.contiguous(), dense)
+        assert bool((buf[free] == CANARY).all())
+        return a
+
+    rows = both(
+        lambda pool: bi_prefill(
+            [sub(s, 0, n) for s, n in zip(seqs, n0, strict=True)], pool, slots, p
+        )
+    )
+    off = 0
+    for ref, n in zip(refs, n0, strict=True):
+        assert same_bits(rows[off : off + n], ref[:n])
+        off += n
+    pos = list(n0)
+    for _ in range(20):
+        rows = both(lambda pool: bi_decode(tokens(seqs, pos), pool, slots, p))
+        for i, ref in enumerate(refs):
+            assert same_bits(rows[i], ref[pos[i]])
+        pos = [q0 + 1 for q0 in pos]
+    for T in (5, 40):
+        stack = lambda key: torch.stack(
+            [s[key][q0 : q0 + T] for s, q0 in zip(seqs, pos, strict=True)], 0
+        )  # noqa: E731
+        rows = both(
+            lambda pool: recurrent_kda_batch_invariant_extend(
+                stack("q"),
+                stack("k"),
+                stack("v"),
+                stack("g"),
+                stack("beta"),
+                A_log=p["A_log"],
+                dt_bias=p["dt_bias"],
+                initial_state=pool,
+                lower_bound=LB,
+                ssm_state_indices=ids,
+            )
+        )
+        for i, ref in enumerate(refs):
+            assert same_bits(rows[i], ref[pos[i] : pos[i] + T])
+        pos = [q0 + T for q0 in pos]
+    # a recycled slot: the same new state in both pools, the explicit reset, then one-token steps
+    fresh = make_seq(40, h, SEED + 790, GATES["long"])
+    ref = one_shot(fresh, p)[0]
+    for pool in (dense, view):
+        pool[slots[2]].copy_(fresh["s0"])
+        recurrent_kda_batch_invariant_reset(pool, ids[2:3])
+    for t in range(20):
+        rows = both(lambda pool: bi_decode(token(fresh, t), pool, [slots[2]], p))
+        assert same_bits(rows[0], ref[t])
+
+
+@needs_device
+def test_graph_replay_on_a_pool_with_spaced_slots():
+    h = 12
+    p = params(h)
+    seqs = [make_seq(60, h, SEED + 720 + i, GATES["steep"]) for i in range(3)]
+    slots = [2, 0, 1]
+    refs = [one_shot(s, p)[0] for s in seqs]
+    view, buf, free = spaced_pool(new_pool(seqs, slots))
+    ids = torch.tensor(slots, dtype=torch.int32, device="cuda")
+    cu = torch.arange(4, dtype=torch.int64, device="cuda")
+    static = {key: t[None].clone() for key, t in tokens(seqs, [0, 0, 0]).items()}
+
+    def step():
+        return recurrent_kda(
+            static["q"],
+            static["k"],
+            static["v"],
+            static["g"],
+            static["beta"],
+            initial_state=view,
+            ssm_state_indices=ids,
+            cu_seqlens=cu,
+            batch_invariant=True,
+            **_fused(p),
+        )[0]
+
+    first = step()
+    for i, ref in enumerate(refs):
+        assert same_bits(first[0, i], ref[0])
+    s_ = torch.cuda.Stream()
+    s_.wait_stream(torch.cuda.current_stream())
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s_), torch.cuda.graph(g, stream=s_):
+        out = step()
+    torch.cuda.current_stream().wait_stream(s_)
+    torch.cuda.synchronize()
+    for t in range(1, 40):
+        tok = tokens(seqs, [t] * 3)
+        for key in static:
+            static[key].copy_(tok[key][None])
+        g.replay()
+        torch.cuda.synchronize()
+        for i, ref in enumerate(refs):
+            assert same_bits(out[0, i], ref[t]), f"step {t}, request {i}"
+    assert bool((buf[free] == CANARY).all())
+
+
+@needs_device
+def test_pool_layouts_other_than_dense_slots_are_refused():
+    h = 16
+    p = params(h)
+    s = make_seq(4, h, SEED + 730, GATES["steep"])
+    dense = new_pool([s, s], [0, 1])
+    slot = dense[0].numel()
+    buf = torch.zeros(8 * slot, dtype=torch.float32, device="cuda")
+    bad = [
+        buf.as_strided(dense.shape, (slot - 4, D * D, D, 1)),  # slots overlap
+        buf.as_strided(dense.shape, (slot + 6, D * D, D, 1)),  # slots off 16 bytes
+        buf.as_strided(dense.shape, (slot, D * D, 1, D)),  # a slot that is not dense
+    ]
+    for pool in bad:
+        with pytest.raises(BatchInvariantUnsupportedError, match="state pool"):
+            bi_decode(token(s, 0), pool, [0], p)
+        with pytest.raises(BatchInvariantUnsupportedError, match="state pool"):
+            bi_prefill([sub(s, 0, 4)], pool, [0], p)
+    assert not bool(buf.any())
+
+
+@needs_device
+def test_output_inside_a_slot_of_a_spaced_pool_is_refused():
+    h = 16
+    p = params(h)
+    s = make_seq(4, h, SEED + 740, GATES["steep"])
+    view, buf, free = spaced_pool(new_pool([s, s], [0, 1]))
+    before = buf.clone()
+    stride = view.stride(0)
+    raw = buf.view(torch.bfloat16)
+    # the last bf16 values of slot 0 and the first of slot 1, with the padding between them
+    lo = 2 * (16 + view[0].numel()) - 2 * 4
+    across = raw[lo : lo + h * D].view(1, 1, h, D)
+    inside = raw[2 * (16 + stride) : 2 * (16 + stride) + h * D].view(1, 1, h, D)
+    for alias in (across, inside):
+        with pytest.raises(BatchInvariantUnsupportedError, match="shares memory"):
+            bi_decode(token(s, 0), view, [0], p, output=alias)
+    assert same_bits(buf, before)
+
+
+@needs_device
+def test_pools_interleaved_in_one_buffer_are_separate_pools():
+    """The layers of a paged cache: each layer's pool is a view of the same buffer at the page stride, one slot of
+    every layer per page. They keep their own open chunks; a view that crosses another layer's slots is refused."""
+    h, layers, pages = 12, 3, 4
+    p = params(h)
+    slot = h * D * D
+    page = layers * slot + 20
+    buf = torch.full((pages * page,), CANARY, dtype=torch.float32, device="cuda")
+    pools = [
+        buf.as_strided((pages, h, D, D), (page, D * D, D, 1), layer * slot)
+        for layer in range(layers)
+    ]
+    seqs = [
+        [make_seq(40, h, SEED + 800 + 10 * layer + i, GATES["steep"]) for i in range(2)]
+        for layer in range(layers)
+    ]
+    refs = [[one_shot(s, p)[0] for s in per_layer] for per_layer in seqs]
+    slots = [3, 1]
+    for pool, per_layer in zip(pools, seqs, strict=True):
+        for s, sl in zip(per_layer, slots, strict=True):
+            pool[sl].copy_(s["s0"])
+    for pos in range(40):
+        for pool, per_layer, ref in zip(pools, seqs, refs, strict=True):
+            rows = bi_decode(tokens(per_layer, [pos, pos]), pool, slots, p)
+            assert same_bits(rows[0], ref[0][pos]) and same_bits(rows[1], ref[1][pos])
+        if pos == 5:
+            crossing = buf.as_strided(
+                (pages, h, D, D), (page, D * D, D, 1), slot // 2
+            )
+            with pytest.raises(BatchInvariantUnsupportedError, match="overlaps"):
+                bi_decode(token(seqs[0][0], 0), crossing, [0], p)
+    free = torch.ones(buf.shape, dtype=torch.bool, device="cuda")
+    for i in range(pages):
+        free[i * page : i * page + layers * slot] = False
+    assert bool((buf[free] == CANARY).all())

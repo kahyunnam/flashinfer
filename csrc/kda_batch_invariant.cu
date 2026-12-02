@@ -41,6 +41,17 @@ void check_aligned(std::initializer_list<TensorView> tensors, uintptr_t bytes = 
   }
 }
 
+// fp32 elements between the pool's slots; each [H, D, D] slot is dense, the slots may be spaced apart
+size_t slot_stride(TensorView state) {
+  const int64_t dense = state.size(1) * state.size(2) * state.size(3);
+  const int64_t stride = state.size(0) > 1 ? state.stride(0) : dense;
+  TVM_FFI_ICHECK(state.stride(3) == 1 && state.stride(2) == state.size(3) &&
+                 state.stride(1) == state.size(2) * state.size(3) && stride >= dense &&
+                 stride % 4 == 0)
+      << "the state pool needs dense [H, 128, 128] slots at a 16-byte aligned stride";
+  return static_cast<size_t>(stride);
+}
+
 }  // namespace
 
 void kda_batch_invariant_decode_step(TensorView q, TensorView k, TensorView v, TensorView g,
@@ -74,7 +85,8 @@ void kda_batch_invariant_decode_step(TensorView q, TensorView k, TensorView v, T
     check_dtype(t, kDLBfloat, 16, "a bf16 tensor");
     CHECK_CONTIGUOUS(t);
   }
-  for (TensorView t : {state, prefix, k_inv_f32_rows, stamp, a_log, dt_bias}) {
+  check_dtype(state, kDLFloat, 32, "state");
+  for (TensorView t : {prefix, k_inv_f32_rows, stamp, a_log, dt_bias}) {
     check_dtype(t, kDLFloat, 32, "an fp32 tensor");
     CHECK_CONTIGUOUS(t);
   }
@@ -98,7 +110,7 @@ void kda_batch_invariant_decode_step(TensorView q, TensorView k, TensorView v, T
       ptr<uint16_t>(update_rows), ptr<uint16_t>(l_rows), ptr<float>(stamp), ptr<const float>(a_log),
       ptr<const float>(dt_bias), static_cast<float>(scale),
       static_cast<float>(half_gate_scale_log2), static_cast<int>(batch),
-      static_cast<int>(num_heads), static_cast<int>(num_slots), stream);
+      static_cast<int>(num_heads), static_cast<int>(num_slots), slot_stride(state), stream);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "kda_batch_invariant_decode_step failed: " << cudaGetErrorString(status);
 }
@@ -143,7 +155,8 @@ void kda_batch_invariant_decode_span(TensorView q, TensorView k, TensorView v, T
     check_dtype(t, kDLBfloat, 16, "a bf16 tensor");
     CHECK_CONTIGUOUS(t);
   }
-  for (TensorView t : {state, prefix, k_inv_f32_rows, stamp, a_log, dt_bias}) {
+  check_dtype(state, kDLFloat, 32, "state");
+  for (TensorView t : {prefix, k_inv_f32_rows, stamp, a_log, dt_bias}) {
     check_dtype(t, kDLFloat, 32, "an fp32 tensor");
     CHECK_CONTIGUOUS(t);
   }
@@ -169,7 +182,7 @@ void kda_batch_invariant_decode_span(TensorView q, TensorView k, TensorView v, T
       ptr<uint16_t>(rhs_rows), ptr<uint16_t>(update_rows), ptr<uint16_t>(l_rows), ptr<float>(stamp),
       ptr<const float>(a_log), ptr<const float>(dt_bias), static_cast<float>(scale),
       static_cast<float>(half_gate_scale_log2), static_cast<int>(batch),
-      static_cast<int>(num_heads), static_cast<int>(num_slots), stream);
+      static_cast<int>(num_heads), static_cast<int>(num_slots), slot_stride(state), stream);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "kda_batch_invariant_decode_span failed: " << cudaGetErrorString(status);
 }
@@ -189,7 +202,7 @@ void kda_batch_invariant_begin(TensorView slots, TensorView state, TensorView st
   check_dtype(state_bf16, kDLBfloat, 16, "state_bf16");
   check_dtype(slots, kDLInt, 32, "slots");
   check_dtype(cnt, kDLInt, 32, "cnt");
-  for (TensorView t : {slots, state, state_bf16, cnt, stamp}) {
+  for (TensorView t : {slots, state_bf16, cnt, stamp}) {
     CHECK_CONTIGUOUS(t);
   }
   CHECK_DEVICE(slots, state);
@@ -199,7 +212,8 @@ void kda_batch_invariant_begin(TensorView slots, TensorView state, TensorView st
   cudaError_t status = bi::Begin(ptr<const int>(slots), ptr<const float>(state),
                                  ptr<uint16_t>(state_bf16), ptr<int>(cnt), ptr<float>(stamp),
                                  static_cast<int>(slots.numel()), static_cast<int>(num_heads),
-                                 static_cast<int>(num_slots), get_stream(state.device()));
+                                 static_cast<int>(num_slots), slot_stride(state),
+                                 get_stream(state.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "kda_batch_invariant_begin failed: " << cudaGetErrorString(status);
 }

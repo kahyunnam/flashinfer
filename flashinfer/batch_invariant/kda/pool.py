@@ -32,7 +32,7 @@ from ..support import unsupported
 from .spec import CHUNK, CLASS, GATE_LOG2_E, HEAD_DIM, STAMP
 
 _IO = torch.bfloat16
-_Key = Tuple[int, int, Tuple[int, ...]]
+_Key = Tuple[int, int, Tuple[int, ...], int]
 _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 #: Side states an overlapping extent took over from: kept with the buffer, since a captured graph may still write them.
 _RETIRED: Dict[_Key, "ExactPool"] = {}
@@ -51,10 +51,42 @@ def _release(storage: int) -> None:
             del table[key]
 
 
+def slot_stride(pool: torch.Tensor) -> int:
+    """fp32 elements between the pool's slots: the slot size, or more when the caller's slots are spaced apart."""
+    return int(pool.stride(0)) if pool.shape[0] > 1 else math.prod(pool.shape[1:])
+
+
+def _slots_meet(a: _Key, b: _Key) -> bool:
+    """Whether a slot of pool ``a`` shares a value with a slot of pool ``b`` of the same buffer (pools whose slots
+    interleave at a common stride, as the layers of a paged cache do, share none)."""
+    (_, a_off, a_shape, a_step), (_, b_off, b_shape, b_step) = a, b
+    a_len, b_len = math.prod(a_shape[1:]), math.prod(b_shape[1:])
+    if (
+        a_off >= b_off + (b_shape[0] - 1) * b_step + b_len
+        or b_off >= a_off + (a_shape[0] - 1) * a_step + a_len
+    ):
+        return False
+    if a_shape[0] > b_shape[0]:
+        return _slots_meet(b, a)
+    for i in range(a_shape[0]):
+        lo = a_off + i * a_step
+        j = min(max((lo - b_off) // b_step, 0), b_shape[0] - 1)
+        for cand in (j, j + 1):
+            start = b_off + cand * b_step
+            if cand < b_shape[0] and lo < start + b_len and start < lo + a_len:
+                return True
+    return False
+
+
 def pool_key(pool: torch.Tensor) -> _Key:
-    """The identity of a pool: its storage, its offset in it and its shape, so every alias of the same extent of one
-    buffer (a full view, a ``detach()``) is the same pool."""
-    return (pool.untyped_storage()._cdata, pool.storage_offset(), tuple(pool.shape))
+    """The identity of a pool: its storage, its offset in it, its shape and its slot stride, so every alias of the
+    same extent of one buffer (a full view, a ``detach()``) is the same pool."""
+    return (
+        pool.untyped_storage()._cdata,
+        pool.storage_offset(),
+        tuple(pool.shape),
+        slot_stride(pool),
+    )
 
 
 def get_pool(pool: torch.Tensor) -> "ExactPool":
@@ -79,10 +111,8 @@ def get_pool(pool: torch.Tensor) -> "ExactPool":
             "a state pool that does not start at a 16-byte boundary",
             "a pool whose first element is 16-byte aligned (the kernels load 16 bytes at a time)",
         )
-    first, last = key[1], key[1] + pool.numel()
     for other in list(_POOLS):
-        storage, offset, shape = other
-        if storage != key[0] or offset >= last or first >= offset + math.prod(shape):
+        if other[0] != key[0] or not _slots_meet(key, other):
             continue
         # another extent of a tracked buffer starts with empty rows: fine only if the tracked one has none open
         if bool((_POOLS[other][0].cnt > 0).any()):
